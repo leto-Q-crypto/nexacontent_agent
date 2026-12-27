@@ -1,0 +1,591 @@
+"""Unit tests for trade_agents.py — run: python -m unittest test_trade_agents -v"""
+import base64, json, os, re, sys, tempfile, unittest
+from pathlib import Path
+from unittest import mock
+
+import trade_agents as ta
+
+
+def _boom(*a, **kw):
+    raise AssertionError("ask() نباید در این مسیر صدا زده شود")
+
+
+class BaseTest(unittest.TestCase):
+    """هر تست DATA را به یک دایرکتوری موقت ایزوله می‌کند."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self._orig_data = ta.DATA
+        ta.DATA = Path(self.tmp.name)
+
+    def tearDown(self):
+        ta.DATA = self._orig_data
+        self.tmp.cleanup()
+
+
+# ===========================================================================
+# ۱) RISKS — الگوهای امنیتی
+# ===========================================================================
+class TestRiskPatterns(unittest.TestCase):
+    CASES = [
+        ("API_KEY = 'sk-1234567890abcdef'", "رمز یا کلید داخل کد"),
+        ("password = 'hunter22'", "رمز یا کلید داخل کد"),
+        ("token = 'abcdef123456'", "رمز یا کلید داخل کد"),
+        ("eval(user_input)", "اجرای متن به‌عنوان کد"),
+        ("exec(code_string)", "اجرای متن به‌عنوان کد"),
+        ("os.system(cmd, shell=True)", "اجرای متن به‌عنوان کد"),
+        ("pickle.loads(blob)", "اجرای متن به‌عنوان کد"),
+        ("cursor.execute('SELECT * FROM users WHERE id = ' + uid)",
+         "احتمال تزریق SQL"),
+        ('db.query(f"DELETE FROM t WHERE x = {y}")', "احتمال تزریق SQL"),
+        ("el.innerHTML = html", "احتمال تزریق در صفحه (XSS)"),
+        ("div.innerHTML += data", "احتمال تزریق در صفحه (XSS)"),
+        ("document.write(user)", "احتمال تزریق در صفحه (XSS)"),
+        ("requests.get(url, verify=False)", "تنظیم ناامن"),
+        ("app.run(debug=True)", "تنظیم ناامن"),
+        ("APP_DEBUG=TRUE", "تنظیم ناامن"),
+        ("Access-Control-Allow-Origin: *", "تنظیم ناامن"),
+        ("hash = md5(password)", "تنظیم ناامن"),
+        ("HASH = SHA1(x)", "تنظیم ناامن"),
+    ]
+
+    def test_known_bad_snippets_are_caught(self):
+        for code, expected in self.CASES:
+            with self.subTest(code=code):
+                found = [label for label, rx in ta.RISKS if re.search(rx, code)]
+                self.assertIn(expected, found,
+                              f"مورد انتظار '{expected}' پیدا نشد در: {code!r}")
+
+    def test_clean_code_has_no_false_positives(self):
+        clean = "def add(a, b):\n    return a + b\n"
+        found = [label for label, rx in ta.RISKS if re.search(rx, clean)]
+        self.assertEqual(found, [], f"هشدار کاذب: {found}")
+
+
+# ===========================================================================
+# ۲) store / load
+# ===========================================================================
+class TestStoreLoad(BaseTest):
+
+    def test_store_creates_backup_before_overwrite(self):
+        ta.store("ledger", [{"who": "a", "amount": "100", "due": ""}])
+        ta.store("ledger", [{"who": "b", "amount": "200", "due": ""}])
+        backups = sorted((ta.DATA / "backup").glob("ledger-*.json"))
+        self.assertEqual(len(backups), 1)
+        backup = json.loads(backups[0].read_text(encoding="utf-8"))
+        self.assertEqual(backup[0]["who"], "a")
+        current = json.loads((ta.DATA / "ledger.json").read_text(encoding="utf-8"))
+        self.assertEqual(current[0]["who"], "b")
+
+    def test_first_store_creates_no_backup(self):
+        ta.store("ledger", [{"who": "x"}])
+        self.assertFalse((ta.DATA / "backup").exists())
+
+    def test_load_team_merges_missing_defaults(self):
+        ta.store("team", {"supplier": {"name": "S", "role": "r",
+                                       "rules": "x", "lessons": "y"}})
+        loaded = ta.load("team")
+        self.assertIn("inspector", loaded)
+        self.assertIn("code", loaded)
+        self.assertEqual(loaded["supplier"]["name"], "S")
+
+    def test_load_non_team_does_not_merge_defaults(self):
+        ta.store("countries", {"TestLand": {"language": "Test", "notes": "T"}})
+        loaded = ta.load("countries")
+        self.assertEqual(list(loaded.keys()), ["TestLand"])
+        self.assertNotIn("ترکیه", loaded)
+
+    def test_load_creates_file_from_defaults_if_missing(self):
+        self.assertFalse((ta.DATA / "ledger.json").exists())
+        loaded = ta.load("ledger")
+        self.assertEqual(loaded, [])
+        self.assertTrue((ta.DATA / "ledger.json").exists())
+
+
+# ===========================================================================
+# ۳) Handler.local — Host header
+# ===========================================================================
+class TestLocalHostCheck(unittest.TestCase):
+
+    def _handler(self, host_value):
+        h = ta.Handler.__new__(ta.Handler)
+        h.headers = {} if host_value is None else {"Host": host_value}
+        return h
+
+    def test_accepts_loopback_variants(self):
+        for host in [f"127.0.0.1:{ta.PORT}", f"localhost:{ta.PORT}",
+                     f"[::1]:{ta.PORT}"]:
+            with self.subTest(host=host):
+                self.assertTrue(self._handler(host).local(),
+                                f"باید بپذیرد: {host}")
+
+    def test_rejects_non_local_and_edge_cases(self):
+        for host in ["evil.com", "192.168.1.1:8765", "10.0.0.1",
+                     f"127.0.0.1:{ta.PORT + 1}", "", None]:
+            with self.subTest(host=host):
+                self.assertFalse(self._handler(host).local(),
+                                 f"باید رد کند: {host!r}")
+
+
+# ===========================================================================
+# ۴) work() — حلقه‌ی ناظر
+# ===========================================================================
+class TestWork(unittest.TestCase):
+    AGENT = ta.DEFAULTS["team"]["code"]
+
+    @mock.patch.object(ta, "ask")
+    def test_pass_returns_output(self, m):
+        m.side_effect = ["x" * 40, "PASS looks fine"]
+        out, ok, verdict = ta.work("m", self.AGENT, "ctx")
+        self.assertTrue(ok)
+        self.assertEqual(out, "x" * 40)
+        self.assertEqual(m.call_count, 2)
+
+    @mock.patch.object(ta, "ask")
+    def test_empty_answer_triggers_retry_then_pass(self, m):
+        m.side_effect = ["", "x" * 40, "PASS good"]
+        out, ok, _ = ta.work("m", self.AGENT, "ctx")
+        self.assertTrue(ok)
+        self.assertEqual(out, "x" * 40)
+        self.assertEqual(m.call_count, 3)
+
+    @mock.patch.object(ta, "ask")
+    def test_auditor_rejects_then_pass_on_retry(self, m):
+        m.side_effect = ["first attempt " + "a" * 30, "FAIL fix X",
+                         "second attempt " + "b" * 30, "PASS ok"]
+        out, ok, _ = ta.work("m", self.AGENT, "ctx")
+        self.assertTrue(ok)
+        self.assertIn("second attempt", out)
+        self.assertEqual(m.call_count, 4)
+
+    @mock.patch.object(ta, "ask")
+    def test_both_attempts_fail_returns_fail(self, m):
+        m.side_effect = ["first attempt " + "a" * 30, "FAIL",
+                         "second attempt " + "b" * 30, "FAIL still"]
+        out, ok, _ = ta.work("m", self.AGENT, "ctx")
+        self.assertFalse(ok)
+        self.assertIn("second attempt", out)
+
+    @mock.patch.object(ta, "ask")
+    def test_both_empty_returns_warning_string(self, m):
+        m.side_effect = ["", ""]
+        out, ok, _ = ta.work("m", self.AGENT, "ctx")
+        self.assertFalse(ok)
+        self.assertIn("⚠", out)
+
+
+# ===========================================================================
+# ۵) review() — skip logic
+# ===========================================================================
+class TestReviewSkip(BaseTest):
+
+    @mock.patch.object(ta, "ask", side_effect=_boom)
+    def test_empty_file_is_skipped(self, m):
+        result = ta.review({"model": "m", "lang": "Persian",
+                            "files": [{"name": "empty.txt", "text": "   "}]})
+        self.assertIn("empty.txt: فایل خالی", result["report"])
+        self.assertEqual(result["results"], [])
+
+    @mock.patch.object(ta, "ask")
+    def test_duplicate_files_are_skipped(self, m):
+        m.side_effect = ["x" * 40, "PASS ok"] * 5
+        result = ta.review({
+            "model": "m", "lang": "Persian",
+            "files": [
+                {"name": "a.py", "text": "print('hi')"},
+                {"name": "b.py", "text": "print('hi')"},
+            ],
+        })
+        self.assertIn("b.py: تکراریِ a.py", result["report"])
+        self.assertEqual(len(result["results"]), 1)
+
+    @mock.patch.object(ta, "ask", side_effect=_boom)
+    def test_binary_file_is_skipped(self, m):
+        result = ta.review({"model": "m", "lang": "Persian",
+                            "files": [{"name": "bin.dat", "text": "ab\x00cd"}]})
+        self.assertIn("bin.dat: متن نیست", result["report"])
+        self.assertEqual(result["results"], [])
+
+
+# ===========================================================================
+# ۶) review() — یافته‌ها (باگ اصلی)
+# ===========================================================================
+class TestReviewFindings(BaseTest):
+
+    @mock.patch.object(ta, "ask")
+    def test_findings_reported_for_reviewed_file(self, m):
+        m.side_effect = ["x" * 40, "PASS ok"] * 5
+        result = ta.review({
+            "model": "m", "lang": "Persian",
+            "files": [{"name": "bad.py",
+                       "text": "ok = 1\nok = 2\neval(x)\nok = 4\n"}],
+        })
+        self.assertIn("bad.py:3", result["report"])
+        self.assertIn("اجرای متن به‌عنوان کد", result["report"])
+
+    @mock.patch.object(ta, "ask", side_effect=_boom)
+    @mock.patch.object(ta, "MAX_PARTS", 2)
+    @mock.patch.object(ta, "CHUNK", 10)
+    def test_no_findings_when_file_skipped_by_cap(self, m):
+        big_file = "eval(x)\n" * 20
+        result = ta.review({
+            "model": "m", "lang": "Persian",
+            "files": [{"name": "big.py", "text": big_file}],
+        })
+        self.assertIn("سقف حجم پر شد", result["report"])
+        self.assertNotIn("big.py:1", result["report"])
+        self.assertIn("هشدارهای خودکار (باید دستی تأیید شوند): 0",
+                      result["report"])
+
+    @mock.patch.object(ta, "ask")
+    def test_findings_count_matches_actual_warnings(self, m):
+        m.side_effect = ["x" * 40, "PASS ok"] * 5
+        result = ta.review({
+            "model": "m", "lang": "Persian",
+            "files": [{"name": "x.py",
+                       "text": "eval(a)\npassword = 'abcdef12'\n"}],
+        })
+        self.assertIn("x.py:1  اجرای متن به‌عنوان کد", result["report"])
+        self.assertIn("x.py:2  رمز یا کلید داخل کد", result["report"])
+
+
+# ===========================================================================
+# ۷) review() — ذخیره‌ی گزارش
+# ===========================================================================
+class TestReviewReportSave(BaseTest):
+
+    @mock.patch.object(ta, "ask")
+    def test_report_file_is_written_once(self, m):
+        m.side_effect = ["x" * 40, "PASS ok"] * 5
+        args = {"model": "m", "lang": "Persian",
+                "files": [{"name": "a.py", "text": "print('x')"}]}
+        r1 = ta.review(args)
+        self.assertIn("ذخیره شد:", r1["report"])
+        files = list((ta.DATA / "reports").glob("review-*.md"))
+        self.assertEqual(len(files), 1)
+        r2 = ta.review(args)
+        self.assertIn("قبلاً ذخیره شده بود", r2["report"])
+        self.assertEqual(len(list((ta.DATA / "reports").glob("review-*.md"))), 1)
+
+
+# ===========================================================================
+# ۸) run() — تزریق ledger به finance
+# ===========================================================================
+class TestRunLedgerCap(BaseTest):
+
+    @mock.patch.object(ta, "ask")
+    def test_ledger_is_capped_when_large(self, m):
+        ledger = [{"who": f"c{i}", "amount": str(i), "due": ""}
+                  for i in range(100)]
+        ta.store("ledger", ledger)
+        captured = []
+
+        def fake_ask(model, system, user, images=None):
+            captured.append((system, user))
+            if "independent auditor" in system:
+                return "PASS ok"
+            return "x" * 40
+
+        m.side_effect = fake_ask
+        ta.run({"model": "m", "lang": "Persian", "agent": "finance",
+                "country": "ترکیه", "text": "check receivables"})
+
+        finance_ctx = [u for (s, u) in captured if "Receivables" in u]
+        self.assertEqual(len(finance_ctx), 1)
+        for i in range(50, 100):
+            self.assertNotIn(f'c{i}"', finance_ctx[0],
+                             f"c{i} نباید تزریق شود")
+        self.assertIn('c0', finance_ctx[0])
+
+
+# ===========================================================================
+# ۹) run() — انتخاب ایجنت
+# ===========================================================================
+class TestRunAgentSelection(BaseTest):
+
+    @mock.patch.object(ta, "ask")
+    def test_explicit_agent_skips_auto_pick(self, m):
+        m.side_effect = ["x" * 40, "PASS ok",
+                         "x" * 40, "PASS ok",
+                         "report text " * 5]
+        ta.run({"model": "m", "lang": "Persian", "agent": "supplier",
+                "country": "ایران", "text": "compare offers",
+                "partner": "Hi, we offer 100$"})
+        first_system = m.call_args_list[0][0][1]
+        self.assertIn("تأمین و قیمت", first_system)
+
+
+# ===========================================================================
+# ۱۰) Handler.do_POST — اعتبارسنجی save
+# ===========================================================================
+class TestSaveValidation(BaseTest):
+
+    def test_save_rejects_wrong_type(self):
+        h = ta.Handler.__new__(ta.Handler)
+        payload = json.dumps({"op": "save", "name": "ledger",
+                              "value": {"not": "a list"}}).encode()
+        h.rfile = mock.Mock()
+        h.rfile.read = lambda n: payload
+        h.headers = {
+            "Host": f"127.0.0.1:{ta.PORT}",
+            "X-Token": ta.TOKEN,
+            "Content-Length": str(len(payload)),
+        }
+        replies = []
+        h.reply = lambda code, body, kind="application/json": replies.append(
+            (code, json.loads(body)))
+        h.do_POST()
+        self.assertEqual(replies[0][1].get("error"), "داده نامعتبر")
+
+
+# ===========================================================================
+# ۱۱) Provider routing — Ollama + دو提供商 چینی
+# ===========================================================================
+class TestProviderRouting(unittest.TestCase):
+
+    def test_bare_name_routes_to_ollama(self):
+        with mock.patch.object(ta, "_ask_ollama", return_value="ok") as m:
+            self.assertEqual(ta.ask("llama3.2", "sys", "usr"), "ok")
+            m.assert_called_once_with("llama3.2", "sys", "usr", None)
+
+    def test_zhipu_prefix_routes(self):
+        with mock.patch.object(ta, "_ask_zhipu", return_value="ok") as m:
+            ta.ask("zhipu/glm-4-flash", "sys", "usr")
+            m.assert_called_once_with("glm-4-flash", "sys", "usr", None)
+
+    def test_siliconflow_prefix_routes(self):
+        with mock.patch.object(ta, "_ask_siliconflow", return_value="ok") as m:
+            ta.ask("siliconflow/Qwen/Qwen2.5-72B-Instruct", "sys", "usr")
+            m.assert_called_once_with("Qwen/Qwen2.5-72B-Instruct",
+                                       "sys", "usr", None)
+
+    def test_siliconflow_deepseek_routes(self):
+        with mock.patch.object(ta, "_ask_siliconflow", return_value="ok") as m:
+            ta.ask("siliconflow/deepseek-ai/DeepSeek-V3", "sys", "usr")
+            m.assert_called_once_with("deepseek-ai/DeepSeek-V3",
+                                       "sys", "usr", None)
+
+    def test_gemini_and_groq_are_gone(self):
+        # هر دو提供商 حذف شدند؛ پیشوندهای قدیمی باید به Ollama بروند
+        with mock.patch.object(ta, "_ask_ollama", return_value="ok") as m:
+            ta.ask("gemini/gemini-2.0-flash", "sys", "usr")
+            m.assert_called_once_with("gemini/gemini-2.0-flash",
+                                       "sys", "usr", None)
+
+
+# ===========================================================================
+# ۱۲) keys file — فقط zhipu و siliconflow
+# ===========================================================================
+class TestKeys(BaseTest):
+
+    def test_keys_empty_when_missing(self):
+        self.assertEqual(ta.keys(), {})
+
+    def test_save_and_load_chinese_keys(self):
+        ta.save_keys({"zhipu": "zp1", "siliconflow": "sf2"})
+        self.assertEqual(ta.keys(), {"zhipu": "zp1", "siliconflow": "sf2"})
+
+    def test_save_keys_creates_file_0600(self):
+        ta.save_keys({"zhipu": "abc"})
+        path = ta.DATA / "keys.json"
+        self.assertTrue(path.exists())
+        if sys.platform != "win32":
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+
+    def test_corrupt_keys_file_falls_back_to_empty(self):
+        (ta.DATA / "keys.json").write_text("{not json", encoding="utf-8")
+        self.assertEqual(ta.keys(), {})
+
+    def test_old_gemini_groq_keys_do_not_break(self):
+        # اگر data/keys.json قدیمی حاوی gemini/groq باشد، نباید کرش کند
+        ta.save_keys({"gemini": "old", "groq": "old",
+                      "zhipu": "z1", "siliconflow": "s2"})
+        k = ta.keys()
+        self.assertEqual(k.get("zhipu"), "z1")
+        self.assertEqual(k.get("siliconflow"), "s2")
+
+
+# ===========================================================================
+# ۱۳) Missing keys → خطای روشن
+# ===========================================================================
+class TestMissingKeyErrors(BaseTest):
+
+    def test_zhipu_without_key_raises_clear_message(self):
+        with self.assertRaises(ValueError) as cm:
+            ta._ask_zhipu("glm-4-flash", "sys", "usr")
+        self.assertIn("Zhipu", str(cm.exception))
+
+    def test_siliconflow_without_key_raises_clear_message(self):
+        with self.assertRaises(ValueError) as cm:
+            ta._ask_siliconflow("Qwen/Qwen2.5-72B-Instruct", "sys", "usr")
+        self.assertIn("SiliconFlow", str(cm.exception))
+
+
+# ===========================================================================
+# ۱۴) Vision detection — مدل‌های چینی چشم‌دار
+# ===========================================================================
+class TestVisionDetection(unittest.TestCase):
+
+    def test_vision_capable_chinese(self):
+        for m in ["zhipu/glm-4v-flash",
+                  "siliconflow/Qwen/Qwen2.5-VL-72B-Instruct",
+                  "siliconflow/Qwen/Qwen2-VL-7B-Instruct",
+                  "qwen-vl-max", "qwen2-vl-7b", "qwen2.5-vl",
+                  "llava:7b", "minicpm-v"]:
+            self.assertTrue(ta.model_supports_vision(m), m)
+
+    def test_not_vision_chinese_text_models(self):
+        for m in ["zhipu/glm-4-flash", "zhipu/glm-4-flashx",
+                  "siliconflow/Qwen/Qwen2.5-72B-Instruct",
+                  "siliconflow/deepseek-ai/DeepSeek-V3",
+                  "llama3.2"]:
+            self.assertFalse(ta.model_supports_vision(m), m)
+
+
+# ===========================================================================
+# ۱۵) review() rejects vision on non-vision model
+# ===========================================================================
+class TestReviewVisionGate(BaseTest):
+
+    @mock.patch.object(ta, "ask", side_effect=_boom)
+    def test_image_skipped_on_non_vision_model(self, m):
+        result = ta.review({
+            "model": "llama3.2", "lang": "Persian",
+            "files": [{"name": "pic.jpg", "image": "AAAA"}],
+        })
+        self.assertIn("تصویر نمی‌فهمد", result["report"])
+        self.assertEqual(result["results"], [])
+
+
+# ===========================================================================
+# ۱۶) _mime_from_b64 magic-byte detection
+# ===========================================================================
+class TestMimeDetection(unittest.TestCase):
+
+    def test_png(self):
+        b64 = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 24).decode()
+        self.assertEqual(ta._mime_from_b64(b64), "image/png")
+
+    def test_jpeg(self):
+        b64 = base64.b64encode(b"\xff\xd8\xff\xe0" + b"\x00" * 28).decode()
+        self.assertEqual(ta._mime_from_b64(b64), "image/jpeg")
+
+    def test_gif(self):
+        b64 = base64.b64encode(b"GIF89a" + b"\x00" * 30).decode()
+        self.assertEqual(ta._mime_from_b64(b64), "image/gif")
+
+    def test_webp(self):
+        b64 = base64.b64encode(b"RIFF\x00\x00\x00\x00WEBP" + b"\x00" * 20).decode()
+        self.assertEqual(ta._mime_from_b64(b64), "image/webp")
+
+    def test_unknown_defaults_to_jpeg(self):
+        b64 = base64.b64encode(b"random data").decode()
+        self.assertEqual(ta._mime_from_b64(b64), "image/jpeg")
+
+    def test_garbage_b64_does_not_crash(self):
+        self.assertEqual(ta._mime_from_b64("###notvalid###"), "image/jpeg")
+
+
+# ===========================================================================
+# ۱۷) state — مدل‌های چینی فقط با کلید
+# ===========================================================================
+class TestStateChineseModels(BaseTest):
+
+    def _state(self):
+        try:
+            ollama_models = [m["name"] for m in ta.ollama("/api/tags")["models"]]
+        except (OSError, json.JSONDecodeError):
+            ollama_models = []
+        models = [[m, m] for m in ollama_models]
+        k = ta.keys()
+        if k.get("zhipu"):
+            models += [["zhipu/glm-4-flash", "Z"]]
+        if k.get("siliconflow"):
+            models += [["siliconflow/Qwen/Qwen2.5-72B-Instruct", "Q"]]
+        return models
+
+    def test_no_keys_no_chinese_models(self):
+        with mock.patch.object(ta, "ollama", return_value={"models": []}):
+            names = [m[0] for m in self._state()]
+        self.assertFalse(any("zhipu/" in n for n in names))
+        self.assertFalse(any("siliconflow/" in n for n in names))
+
+    def test_zhipu_key_adds_glm(self):
+        ta.save_keys({"zhipu": "test"})
+        with mock.patch.object(ta, "ollama", return_value={"models": []}):
+            names = [m[0] for m in self._state()]
+        self.assertIn("zhipu/glm-4-flash", names)
+        self.assertNotIn("siliconflow/Qwen/Qwen2.5-72B-Instruct", names)
+
+    def test_siliconflow_key_adds_qwen(self):
+        ta.save_keys({"siliconflow": "test"})
+        with mock.patch.object(ta, "ollama", return_value={"models": []}):
+            names = [m[0] for m in self._state()]
+        self.assertIn("siliconflow/Qwen/Qwen2.5-72B-Instruct", names)
+        self.assertNotIn("zhipu/glm-4-flash", names)
+
+    def test_empty_key_value_hides_models(self):
+        ta.save_keys({"zhipu": "", "siliconflow": ""})
+        with mock.patch.object(ta, "ollama", return_value={"models": []}):
+            models = self._state()
+        self.assertEqual(models, [])
+
+
+# ===========================================================================
+# ۱۸) PAGE — قراردادهای UI
+# ===========================================================================
+class TestPageContracts(unittest.TestCase):
+
+    def test_vision_excluded_from_agent_select(self):
+        self.assertIn('k!=="inspector"&&k!=="vision"', ta.PAGE)
+
+    def test_refresh_has_catch(self):
+        self.assertIn('refresh().catch(e=>', ta.PAGE)
+
+    def test_save_returns_boolean(self):
+        self.assertIn('return true', ta.PAGE)
+        self.assertIn('return false', ta.PAGE)
+
+    def test_add_clears_inputs_after_save(self):
+        self.assertIn(
+            'if(ok){$("who").value="";$("amount").value="";$("due").value=""}',
+            ta.PAGE)
+
+
+class TestPageChineseUI(unittest.TestCase):
+
+    def test_cloud_warning_div_exists(self):
+        self.assertIn('id="cloud_warn"', ta.PAGE)
+
+    def test_cloud_warning_checks_chinese_prefixes_only(self):
+        self.assertIn('startsWith("zhipu/")', ta.PAGE)
+        self.assertIn('startsWith("siliconflow/")', ta.PAGE)
+        # gemini/groq دیگر در هشدار نیست
+        self.assertNotIn('startsWith("gemini/")', ta.PAGE)
+        self.assertNotIn('startsWith("groq/")', ta.PAGE)
+
+    def test_zhipu_key_input_exists(self):
+        self.assertIn('id="zhipu_key"', ta.PAGE)
+
+    def test_siliconflow_key_input_exists(self):
+        self.assertIn('id="siliconflow_key"', ta.PAGE)
+
+    def test_gemini_groq_inputs_are_gone(self):
+        self.assertNotIn('id="gemini_key"', ta.PAGE)
+        self.assertNotIn('id="groq_key"', ta.PAGE)
+
+    def test_save_keys_includes_zhipu(self):
+        self.assertIn('zhipu:$("zhipu_key").value.trim()', ta.PAGE)
+
+    def test_save_keys_includes_siliconflow(self):
+        self.assertIn('siliconflow:$("siliconflow_key").value.trim()', ta.PAGE)
+
+    def test_model_onchange_handler(self):
+        self.assertIn('$("model").onchange=updateWarn', ta.PAGE)
+
+    def test_vision_hint_mentions_glm4v(self):
+        self.assertIn("GLM-4V-Flash", ta.PAGE)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
