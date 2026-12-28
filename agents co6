@@ -1,0 +1,163 @@
+کدهای ایجنت‌ها (agents/) و اجرا (main.py)
+agents/base_agent.py
+```
+
+class BaseAgent:
+
+    def __init__(self, name: str, router, memory, audit, config: dict):
+
+        self.name = name
+
+        self.router = router
+
+        self.memory = memory
+
+        self.audit = audit
+
+        self.config = config
+
+    def run(self, code_snippet: str, context: str = "") -> dict:
+
+        raise NotImplementedError
+
+```
+
+agents/scanner_static.py
+```
+
+from agents.base_agent import BaseAgent
+
+class StaticBugScannerAgent(BaseAgent):
+
+    def run(self, code_snippet: str, context: str = "") -> dict:
+
+        prompt = f"Analyze for bugs, logic flaws, unhandled exceptions, and performance issues.\nCode:\n{code_snippet}\nContext: {context}"
+
+        result = self.router.generate(prompt, self.config)
+
+        self.audit.record(self.name, "static_scan", "completed", {"summary": str(result)[:200]})
+
+        return {"agent": self.name, "report": result}
+
+```
+
+agents/scanner_threat.py
+```
+
+from agents.base_agent import BaseAgent
+
+class ThreatScannerAgent(BaseAgent):
+
+    def run(self, code_snippet: str, context: str = "") -> dict:
+
+        known_threats = self.memory.get_recent_patterns(limit=15)
+
+        prompt = (
+
+            "Scan proactively for 2025-2026 attack vectors (AI-agent prompt injection, "
+
+            "supply-chain abuse, auth bypass, SSRF, SQLi, XSS).\n"
+
+            f"Known threat memory: {known_threats}\nCode:\n{code_snippet}"
+
+        )
+
+        result = self.router.generate(prompt, self.config)
+
+        self.audit.record(self.name, "threat_scan", "completed", {"summary": str(result)[:200]})
+
+        return {"agent": self.name, "report": result}
+
+```
+
+agents/advisor_agent.py
+```
+
+from agents.base_agent import BaseAgent
+
+class AdvisorAgent(BaseAgent):
+
+    def run(self, scanner_reports: list, human_decision: str) -> dict:
+
+        prompt = (
+
+            "Synthesize the following independent scanner reports and the human decision "
+
+            "into ONE unified, actionable remediation prompt for coding agents.\n"
+
+            f"Reports: {scanner_reports}\nHuman Decision: {human_decision}"
+
+        )
+
+        result = self.router.generate(prompt, self.config)
+
+        self.audit.record(self.name, "advise", "completed", {"decision": human_decision})
+
+        return {"agent": self.name, "unified_prompt": result}
+
+```
+
+main.py
+```
+
+from core.model_router import ModelRouter
+
+from core.memory_store import MemoryStore
+
+from core.audit_log import AuditLog
+
+from agents.scanner_static import StaticBugScannerAgent
+
+from agents.scanner_threat import ThreatScannerAgent
+
+from agents.advisor_agent import AdvisorAgent
+
+def main():
+
+    config = {
+
+        "deepseek_endpoint": "http://localhost:8000/v1/chat/completions",
+
+        "gemini_endpoint": "http://localhost:8001/v1/generate",
+
+        "local_oss_endpoint": "http://localhost:11434/api/generate",
+
+        "local_model": "qwen2.5-coder"
+
+    }
+
+    router = ModelRouter()
+
+    memory = MemoryStore()
+
+    audit = AuditLog()
+
+    scanner_a = StaticBugScannerAgent("StaticScanner", router, memory, audit, config)
+
+    scanner_b = ThreatScannerAgent("ThreatScanner", router, memory, audit, config)
+
+    advisor = AdvisorAgent("Advisor", router, memory, audit, config)
+
+    sample_code = "def login(u, p): return f'SELECT * FROM users WHERE u={u}'"
+
+    report_a = scanner_a.run(sample_code)
+
+    report_b = scanner_b.run(sample_code)
+
+    print("REPORT A:", report_a)
+
+    print("REPORT B:", report_b)
+
+    # Human-in-the-loop gate before advisor generates unified prompt
+
+    human_decision = "Prioritize SQLi fix and add parameterized queries."
+
+    final_prompt = advisor.run([report_a, report_b], human_decision)
+
+    print("UNIFIED PROMPT:", final_prompt)
+
+if __name__ == "__main__":
+
+    main()
+
+```
